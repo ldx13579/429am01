@@ -35,6 +35,7 @@ class StackingEnsemble:
                  meta_learner: Optional[BaseEstimator] = None,
                  use_orig_features: bool = False,
                  cv_folds: int = 5,
+                 skip_base_model_training: bool = False,
                  random_state: int = 42):
         """
         初始化Stacking集成
@@ -44,12 +45,16 @@ class StackingEnsemble:
             meta_learner: 元学习器（默认为逻辑回归）
             use_orig_features: 是否在元学习中使用原始特征
             cv_folds: 交叉验证折数（用于生成元特征）
+            skip_base_model_training: 是否跳过基模型训练，直接使用已训练模型生成元特征
+                - True: 直接使用传入的已训练基模型预测生成元特征，不进行CV，也不重新训练
+                - False: 标准Stacking流程，每折训练基模型生成OOF预测，最后用全部数据重新训练
             random_state: 随机种子
         """
         self.base_models = base_models
         self.meta_learner = meta_learner or self._create_default_meta_learner()
         self.use_orig_features = use_orig_features
         self.cv_folds = cv_folds
+        self.skip_base_model_training = skip_base_model_training
         self.random_state = random_state
         
         # 元特征标准化器
@@ -63,6 +68,7 @@ class StackingEnsemble:
         logger.info(f"  元学习器: {type(self.meta_learner).__name__}")
         logger.info(f"  使用原始特征: {use_orig_features}")
         logger.info(f"  CV折数: {cv_folds}")
+        logger.info(f"  跳过基模型训练: {skip_base_model_training}")
     
     def _create_default_meta_learner(self) -> BaseEstimator:
         """
@@ -142,6 +148,54 @@ class StackingEnsemble:
         
         return oof_predictions, y
     
+    def _generate_meta_features_from_pretrained(self,
+                                                 X: np.ndarray,
+                                                 y: np.ndarray,
+                                                 base_models: OrderedDict) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        直接使用已训练的基模型生成元特征（不进行CV，直接预测）
+        当 skip_base_model_training=True 时使用此方法
+        
+        Args:
+            X: 特征矩阵
+            y: 标签
+            base_models: 已训练的基模型字典
+            
+        Returns:
+            (meta_features, y) 元特征和对应标签
+        """
+        logger.info(f"\n生成元特征（使用已训练模型直接预测）...")
+        logger.info(f"  样本数: {len(X)}")
+        logger.info(f"  基模型数量: {len(base_models)}")
+        logger.info(f"  ⚠️  跳过CV，直接使用已训练模型预测（可能存在信息泄漏风险）")
+        
+        n_samples = len(X)
+        n_models = len(base_models)
+        
+        # 存储所有模型的预测
+        meta_features = np.zeros((n_samples, n_models * 2))  # 每个模型输出2个概率
+        
+        model_indices = list(base_models.keys())
+        
+        for model_idx, (name, model) in enumerate(base_models.items()):
+            # 直接使用已训练模型预测
+            if hasattr(model, 'predict_proba'):
+                y_prob = model.predict_proba(X)
+            else:
+                # 如果没有predict_proba，使用predict并转换
+                y_pred = model.predict(X)
+                y_prob = np.column_stack([1 - y_pred, y_pred])
+            
+            # 存储预测
+            meta_features[:, model_idx*2:(model_idx+1)*2] = y_prob
+            
+            logger.info(f"  模型 {name}: 已生成预测")
+        
+        logger.info(f"\n元特征生成完成!")
+        logger.info(f"  元特征形状: {meta_features.shape}")
+        
+        return meta_features, y
+    
     def _combine_features(self, meta_features: np.ndarray, 
                           orig_features: Optional[np.ndarray] = None) -> np.ndarray:
         """
@@ -183,8 +237,13 @@ class StackingEnsemble:
         # 确定用于生成元特征的基模型
         models_for_oof = base_models_for_oof or self.base_models
         
-        # 1. 生成元特征（使用OOF预测）
-        meta_features, y_meta = self._generate_meta_features(X, y, models_for_oof)
+        # 1. 生成元特征
+        if self.skip_base_model_training:
+            # 直接使用已训练模型预测生成元特征（不进行CV）
+            meta_features, y_meta = self._generate_meta_features_from_pretrained(X, y, models_for_oof)
+        else:
+            # 标准Stacking：使用OOF预测生成元特征
+            meta_features, y_meta = self._generate_meta_features(X, y, models_for_oof)
         
         # 2. 组合特征（如果需要）
         if self.use_orig_features:
@@ -200,12 +259,15 @@ class StackingEnsemble:
         logger.info(f"\n训练元学习器...")
         self.meta_learner.fit(scaled_features, y_meta)
         
-        # 5. 使用全部数据重新训练基模型（以便预测时使用）
-        logger.info(f"\n使用全部数据重新训练基模型...")
-        for name, model in self.base_models.items():
-            if hasattr(model, 'fit'):
-                logger.info(f"  训练模型: {name}")
-                model.fit(X, y)
+        # 5. 使用全部数据重新训练基模型（仅当不跳过时）
+        if not self.skip_base_model_training:
+            logger.info(f"\n使用全部数据重新训练基模型...")
+            for name, model in self.base_models.items():
+                if hasattr(model, 'fit'):
+                    logger.info(f"  训练模型: {name}")
+                    model.fit(X, y)
+        else:
+            logger.info(f"\n跳过基模型重新训练（使用已训练模型）")
         
         self._is_fitted = True
         
@@ -280,6 +342,7 @@ class BlendingEnsemble:
                  meta_learner: Optional[BaseEstimator] = None,
                  use_orig_features: bool = False,
                  holdout_ratio: float = 0.2,
+                 skip_base_model_training: bool = False,
                  random_state: int = 42):
         """
         初始化Blending集成
@@ -289,6 +352,9 @@ class BlendingEnsemble:
             meta_learner: 元学习器
             use_orig_features: 是否使用原始特征
             holdout_ratio: hold-out集比例
+            skip_base_model_training: 是否跳过基模型训练，直接使用已训练模型
+                - True: 直接使用传入的已训练基模型，不重新训练
+                - False: 标准Blending流程，在训练集训练基模型，最后用全部数据重新训练
             random_state: 随机种子
         """
         self.base_models = base_models
@@ -297,6 +363,7 @@ class BlendingEnsemble:
         )
         self.use_orig_features = use_orig_features
         self.holdout_ratio = holdout_ratio
+        self.skip_base_model_training = skip_base_model_training
         self.random_state = random_state
         
         self.scaler: Optional[StandardScaler] = None
@@ -305,6 +372,7 @@ class BlendingEnsemble:
         logger.info(f"Blending集成初始化:")
         logger.info(f"  基模型数量: {len(base_models)}")
         logger.info(f"  Hold-out比例: {holdout_ratio}")
+        logger.info(f"  跳过基模型训练: {skip_base_model_training}")
     
     def fit(self, X: np.ndarray, y: np.ndarray) -> 'BlendingEnsemble':
         """
@@ -335,12 +403,15 @@ class BlendingEnsemble:
         logger.info(f"  训练集: {len(X_train)} 样本")
         logger.info(f"  Hold-out集: {len(X_holdout)} 样本")
         
-        # 2. 在训练集上训练基模型
-        logger.info(f"\n在训练集上训练基模型...")
-        for name, model in self.base_models.items():
-            if hasattr(model, 'fit'):
-                logger.info(f"  训练模型: {name}")
-                model.fit(X_train, y_train)
+        # 2. 在训练集上训练基模型（仅当不跳过时）
+        if not self.skip_base_model_training:
+            logger.info(f"\n在训练集上训练基模型...")
+            for name, model in self.base_models.items():
+                if hasattr(model, 'fit'):
+                    logger.info(f"  训练模型: {name}")
+                    model.fit(X_train, y_train)
+        else:
+            logger.info(f"\n跳过基模型训练（使用已训练模型）")
         
         # 3. 在hold-out集上生成元特征
         logger.info(f"\n在Hold-out集上生成元特征...")
@@ -372,12 +443,15 @@ class BlendingEnsemble:
         logger.info(f"\n训练元学习器...")
         self.meta_learner.fit(scaled_features, y_holdout)
         
-        # 7. 使用全部数据重新训练基模型
-        logger.info(f"\n使用全部数据重新训练基模型...")
-        for name, model in self.base_models.items():
-            if hasattr(model, 'fit'):
-                logger.info(f"  训练模型: {name}")
-                model.fit(X, y)
+        # 7. 使用全部数据重新训练基模型（仅当不跳过时）
+        if not self.skip_base_model_training:
+            logger.info(f"\n使用全部数据重新训练基模型...")
+            for name, model in self.base_models.items():
+                if hasattr(model, 'fit'):
+                    logger.info(f"  训练模型: {name}")
+                    model.fit(X, y)
+        else:
+            logger.info(f"\n跳过基模型重新训练（保持已训练状态）")
         
         self._is_fitted = True
         

@@ -289,6 +289,7 @@ class IncrementalXGBoost:
                  initial_config: dict = None,
                  update_method: str = 'retrain',  # 'retrain' or 'update'
                  learning_rate_decay: float = 0.9,
+                 min_learning_rate: float = 0.001,
                  random_state: int = 42):
         """
         初始化增量学习XGBoost
@@ -297,11 +298,13 @@ class IncrementalXGBoost:
             initial_config: 初始XGBoost配置
             update_method: 更新方法 ('retrain' 重新训练, 'update' 增量更新)
             learning_rate_decay: 学习率衰减因子
+            min_learning_rate: 学习率下界，衰减到底限后不再降低
             random_state: 随机种子
         """
         self.initial_config = initial_config or XGBOOST_CONFIG.copy()
         self.update_method = update_method
         self.learning_rate_decay = learning_rate_decay
+        self.min_learning_rate = min_learning_rate
         self.random_state = random_state
         
         self.model: Optional[xgb.Booster] = None
@@ -315,6 +318,8 @@ class IncrementalXGBoost:
         logger.info(f"增量学习XGBoost初始化:")
         logger.info(f"  更新方法: {update_method}")
         logger.info(f"  初始学习率: {self.current_learning_rate}")
+        logger.info(f"  学习率衰减: {learning_rate_decay}")
+        logger.info(f"  学习率下界: {min_learning_rate}")
     
     def initial_train(self, X: np.ndarray, y: np.ndarray):
         """
@@ -383,9 +388,16 @@ class IncrementalXGBoost:
             logger.info(f"\n增量更新 #{self.n_updates}: 在现有模型基础上继续训练")
             logger.info(f"  新增样本数: {len(X_new)}")
             
-            # 衰减学习率
+            # 衰减学习率，并设置下界
+            old_lr = self.current_learning_rate
             self.current_learning_rate *= self.learning_rate_decay
-            logger.info(f"  学习率: {self.current_learning_rate:.6f}")
+            # 确保学习率不低于下界
+            self.current_learning_rate = max(self.current_learning_rate, self.min_learning_rate)
+            
+            if self.current_learning_rate < old_lr:
+                logger.info(f"  学习率衰减: {old_lr:.6f} -> {self.current_learning_rate:.6f}")
+            else:
+                logger.info(f"  学习率已达下界: {self.current_learning_rate:.6f} (不再降低)")
             
             # 创建DMatrix
             dnew = xgb.DMatrix(X_new, label=y_new)
@@ -451,7 +463,9 @@ class DriftAdaptiveEnsemble:
                  base_models: OrderedDict,
                  adaptation_method: str = 'performance_based',  # 'performance_based', 'drift_based', 'hybrid'
                  forgetting_factor: float = 0.95,
-                 min_weight: float = 0.01):
+                 min_weight: float = 0.01,
+                 max_weight: float = 0.8,
+                 smoothing_factor: float = 0.5):
         """
         初始化漂移自适应集成
         
@@ -460,11 +474,15 @@ class DriftAdaptiveEnsemble:
             adaptation_method: 自适应方法
             forgetting_factor: 遗忘因子（用于指数衰减）
             min_weight: 最小权重
+            max_weight: 最大权重（上限钳制），防止单次评估波动导致权重极端偏移
+            smoothing_factor: 平滑因子，用于新旧权重的平滑混合 (0-1)，越小越平滑
         """
         self.base_models = base_models
         self.adaptation_method = adaptation_method
         self.forgetting_factor = forgetting_factor
         self.min_weight = min_weight
+        self.max_weight = max_weight
+        self.smoothing_factor = smoothing_factor
         
         # 模型权重
         self.weights = np.ones(len(base_models)) / len(base_models)
@@ -483,6 +501,89 @@ class DriftAdaptiveEnsemble:
         logger.info(f"  基模型数量: {len(base_models)}")
         logger.info(f"  自适应方法: {adaptation_method}")
         logger.info(f"  遗忘因子: {forgetting_factor}")
+        logger.info(f"  最小权重: {min_weight}")
+        logger.info(f"  最大权重: {max_weight}")
+        logger.info(f"  平滑因子: {smoothing_factor}")
+    
+    def _smooth_and_clamp_weights(self, 
+                                   raw_weights: np.ndarray,
+                                   old_weights: np.ndarray) -> np.ndarray:
+        """
+        权重平滑归一与上限钳制
+        防止单次评估波动导致权重极端偏移
+        
+        Args:
+            raw_weights: 原始计算出的新权重
+            old_weights: 旧权重
+        Returns:
+            处理后的权重
+        """
+        n_models = len(raw_weights)
+        
+        # 1. 平滑混合：新旧权重按 smoothing_factor 混合
+        # smoothing_factor 越小，旧权重占比越大，越平滑
+        smoothed_weights = (
+            old_weights * (1 - self.smoothing_factor) + 
+            raw_weights * self.smoothing_factor
+        )
+        
+        # 2. 上限钳制：限制最大权重
+        clamped_weights = np.minimum(smoothed_weights, self.max_weight)
+        
+        # 3. 下限钳制：限制最小权重
+        clamped_weights = np.maximum(clamped_weights, self.min_weight)
+        
+        # 4. 重新归一化（因为钳制后权重和可能不为1）
+        weight_sum = clamped_weights.sum()
+        if weight_sum > 0:
+            normalized_weights = clamped_weights / weight_sum
+        else:
+            normalized_weights = np.ones(n_models) / n_models
+        
+        # 5. 再次检查钳制（归一化后可能又超出范围）
+        # 使用迭代方法确保所有约束都满足
+        final_weights = self._normalize_with_constraints(normalized_weights)
+        
+        return final_weights
+    
+    def _normalize_with_constraints(self, weights: np.ndarray) -> np.ndarray:
+        """
+        带约束的归一化，确保最小权重和最大权重都被满足
+        
+        Args:
+            weights: 初始权重
+        Returns:
+            满足约束的权重
+        """
+        n_models = len(weights)
+        weights = weights.copy()
+        
+        # 迭代调整直到满足约束
+        for _ in range(10):  # 最多迭代10次
+            changed = False
+            
+            # 应用最小权重
+            for i in range(n_models):
+                if weights[i] < self.min_weight:
+                    weights[i] = self.min_weight
+                    changed = True
+            
+            # 应用最大权重
+            for i in range(n_models):
+                if weights[i] > self.max_weight:
+                    weights[i] = self.max_weight
+                    changed = True
+            
+            # 重新归一化
+            weight_sum = weights.sum()
+            if weight_sum > 0 and abs(weight_sum - 1.0) > 1e-10:
+                weights = weights / weight_sum
+                changed = True
+            
+            if not changed:
+                break
+        
+        return weights
     
     def update_weights_by_performance(self, 
                                         X_val: np.ndarray, 
@@ -520,22 +621,25 @@ class DriftAdaptiveEnsemble:
         
         performances = np.array(performances)
         
-        # 计算新权重（使用指数衰减）
+        # 保存旧权重
+        old_weights = self.weights.copy()
+        
+        # 计算原始权重（使用指数衰减）
         # 权重 = exp(performance * alpha)
         alpha = 5.0  # 锐化因子
         raw_weights = np.exp(performances * alpha)
         
+        # 归一化原始权重
+        raw_weights_normalized = raw_weights / raw_weights.sum()
+        
         # 应用遗忘因子：新权重 = 旧权重 * forgetting_factor + 新权重 * (1 - forgetting_factor)
-        new_weights = (
-            self.weights * self.forgetting_factor + 
-            raw_weights / raw_weights.sum() * (1 - self.forgetting_factor)
+        intermediate_weights = (
+            old_weights * self.forgetting_factor + 
+            raw_weights_normalized * (1 - self.forgetting_factor)
         )
         
-        # 确保最小权重
-        new_weights = np.maximum(new_weights, self.min_weight)
-        
-        # 归一化
-        self.weights = new_weights / new_weights.sum()
+        # 平滑归一与上限钳制：防止单次评估波动导致权重极端偏移
+        self.weights = self._smooth_and_clamp_weights(intermediate_weights, old_weights)
         
         logger.info(f"  更新后的权重:")
         for i, (idx, w) in enumerate(zip(model_indices, self.weights)):
@@ -566,17 +670,20 @@ class DriftAdaptiveEnsemble:
         
         raw_weights = np.array(raw_weights)
         
+        # 保存旧权重
+        old_weights = self.weights.copy()
+        
+        # 归一化原始权重
+        raw_weights_normalized = raw_weights / raw_weights.sum()
+        
         # 应用遗忘因子
-        new_weights = (
-            self.weights * self.forgetting_factor + 
-            raw_weights / raw_weights.sum() * (1 - self.forgetting_factor)
+        intermediate_weights = (
+            old_weights * self.forgetting_factor + 
+            raw_weights_normalized * (1 - self.forgetting_factor)
         )
         
-        # 确保最小权重
-        new_weights = np.maximum(new_weights, self.min_weight)
-        
-        # 归一化
-        self.weights = new_weights / new_weights.sum()
+        # 平滑归一与上限钳制：防止单次评估波动导致权重极端偏移
+        self.weights = self._smooth_and_clamp_weights(intermediate_weights, old_weights)
         
         logger.info(f"  更新后的权重:")
         for i, (idx, w) in enumerate(zip(model_indices, self.weights)):
@@ -646,17 +753,20 @@ class DriftAdaptiveEnsemble:
         # 计算权重
         raw_weights = np.exp(combined_scores * 3.0)
         
+        # 保存旧权重
+        old_weights = self.weights.copy()
+        
+        # 归一化原始权重
+        raw_weights_normalized = raw_weights / raw_weights.sum()
+        
         # 应用遗忘因子
-        new_weights = (
-            self.weights * self.forgetting_factor + 
-            raw_weights / raw_weights.sum() * (1 - self.forgetting_factor)
+        intermediate_weights = (
+            old_weights * self.forgetting_factor + 
+            raw_weights_normalized * (1 - self.forgetting_factor)
         )
         
-        # 确保最小权重
-        new_weights = np.maximum(new_weights, self.min_weight)
-        
-        # 归一化
-        self.weights = new_weights / new_weights.sum()
+        # 平滑归一与上限钳制：防止单次评估波动导致权重极端偏移
+        self.weights = self._smooth_and_clamp_weights(intermediate_weights, old_weights)
         
         logger.info(f"  更新后的权重:")
         for i, (idx, w) in enumerate(zip(model_indices, self.weights)):
